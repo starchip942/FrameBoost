@@ -19,7 +19,7 @@ struct PickedMovie: Transferable {
     }
 }
 
-struct ContentView: View {
+struct VideoView: View {
     @StateObject private var model = AppModel()
     @State private var pickerItem: PhotosPickerItem?
     @State private var showFiles = false

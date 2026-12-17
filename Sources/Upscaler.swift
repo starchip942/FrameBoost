@@ -98,6 +98,7 @@ final class Upscaler {
         case .apple:
             guard let processor, let srcPool, let dstPool, let transfer else { return try resize(CIImage(cvPixelBuffer: frame)) }
             let src = try srcPool.make()
+            tagRec709(src)
             let status = VTPixelTransferSessionTransferImage(transfer, from: frame, to: src)
             guard status == noErr else { throw FrameBoostError.message("Couldn't prepare a frame for upscaling (\(status)).") }
             let dst = try dstPool.make()
