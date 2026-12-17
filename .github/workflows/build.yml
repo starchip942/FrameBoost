@@ -15,9 +15,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # coremltools has no native wheels for newer Pythons yet
+
       - name: Check the RIFE Core ML model gives the right picture
         run: |
-          python3 -m venv /tmp/venv
+          python -m venv /tmp/venv
           /tmp/venv/bin/pip install --quiet coremltools pillow numpy
           /tmp/venv/bin/python Tests/check_model.py
 
