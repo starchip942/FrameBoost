@@ -33,9 +33,15 @@ final class BufferPool {
         pool = p
     }
 
+    /// Never keeps more than 8 buffers around, so memory can't keep growing.
     func make() throws -> CVPixelBuffer {
         var b: CVPixelBuffer?
-        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &b)
+        let aux = [kCVPixelBufferPoolAllocationThresholdKey as String: 8] as CFDictionary
+        var status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, aux, &b)
+        if status == kCVReturnWouldExceedAllocationThreshold {
+            CVPixelBufferPoolFlush(pool, .excessBuffers)
+            status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &b)
+        }
         guard status == kCVReturnSuccess, let b else {
             throw FrameBoostError.message("Ran out of frame buffers (error \(status)).")
         }

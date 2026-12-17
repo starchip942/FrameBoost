@@ -117,6 +117,17 @@ final class QueueModel: ObservableObject {
 
     var waitingCount: Int { items.filter { $0.status == .waiting }.count }
 
+    init() {
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                                               object: nil, queue: .main) { _ in
+            DiagnosticsLog.shared.write("Memory warning from iPadOS: \(DiagnosticsLog.memoryText())")
+        }
+        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
+                                               object: nil, queue: .main) { _ in
+            DiagnosticsLog.shared.write("Heat level changed: \(ProcessInfo.processInfo.thermalState.rawValue) (0 cool … 3 very hot)")
+        }
+    }
+
     // MARK: Adding
 
     func addVideos(_ sources: [SourceFile]) async {
@@ -222,13 +233,17 @@ final class QueueModel: ObservableObject {
             item.elapsed = Date().timeIntervalSince(start)
             item.timeLeft = nil
             item.status = .done
+            DiagnosticsLog.shared.write("Done: \(item.name) in \(Fmt.time(item.elapsed)) \(DiagnosticsLog.memoryText())")
             item.source.cleanUp()
             if autoSaveToPhotos, let out = item.outputURL { save(item, out) }
         } catch is CancellationError {
             item.status = .stopped
         } catch {
             if Task.isCancelled || stopRequested { item.status = .stopped }
-            else { item.status = .failed(error.localizedDescription) }
+            else {
+                item.status = .failed(error.localizedDescription)
+                DiagnosticsLog.shared.write("Failed: \(item.name): \(error.localizedDescription)")
+            }
         }
         currentJob = nil
     }

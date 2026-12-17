@@ -170,75 +170,117 @@ final class Pipeline {
         writer.startSession(atSourceTime: .zero)
         audioPump?.start()
 
-        // A small window of decoded frames
-        var frames: [Int: CVPixelBuffer] = [:]
-        var padded: [Int: CVPixelBuffer] = [:]
-        var cutAfter: [Int: Bool] = [:]
-        var nextToRead = 0
-        func frame(_ i: Int) -> CVPixelBuffer? {
-            while nextToRead <= i {
-                guard let sample = videoOut.copyNextSampleBuffer() else { return nil }
-                guard let pb = CMSampleBufferGetImageBuffer(sample) else { continue }
-                frames[nextToRead] = pb
-                nextToRead += 1
-            }
-            return frames[i]
-        }
-
+        // The frame loop runs on its own thread with a memory pool that is emptied after every
+        // frame. (In an async loop iOS never empties it, memory slowly fills up and the app gets
+        // closed partway through a long video.)
         let total = max(1, Int((info.duration * outFPS).rounded()))
-        var k = 0
+        let cancelFlag = CancelFlag()
+        let log = DiagnosticsLog.shared
+        log.write("Video start: \(info.url.lastPathComponent) \(srcW)x\(srcH)@\(Fmt.fps(info.fps)) -> \(outW)x\(outH)@\(Fmt.fps(outFPS)), upscaler \(upscaler.engine)")
+        let ci = self.ci
+        let written: Int
         do {
-            while true {
-                try Task.checkCancellation()
-                let pos = Double(k) * step
-                var i = Int((pos + 1e-6).rounded(.down))
-                var t = pos - Double(i)
-                if t > 0.995 { i += 1; t = 0 }
-                guard let a = frame(i) else { break }
-                for old in frames.keys where old < i { frames[old] = nil; padded[old] = nil; cutAfter[old] = nil }
-
-                var picture: CVPixelBuffer = a
-                if t >= 0.005, let interpolator {
-                    guard let b = frame(i + 1) else { break }
-                    let isCut: Bool
-                    if let known = cutAfter[i] { isCut = known } else {
-                        isCut = cuts.difference(a, b) > 0.14
-                        cutAfter[i] = isCut
-                    }
-                    if isCut {
-                        picture = t < 0.5 ? a : b
-                    } else {
-                        try autoreleasepool {
-                            if padded[i] == nil { padded[i] = try interpolator.pad(a) }
-                            if padded[i + 1] == nil { padded[i + 1] = try interpolator.pad(b) }
-                            picture = try interpolator.interpolate(padded[i]!, padded[i + 1]!, t: Float(t))
+        written = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Int, Error>) in
+                let thread = Thread {
+                    var frames: [Int: CVPixelBuffer] = [:]
+                    var padded: [Int: CVPixelBuffer] = [:]
+                    var cutAfter: [Int: Bool] = [:]
+                    var nextToRead = 0
+                    func frame(_ i: Int) -> CVPixelBuffer? {
+                        while nextToRead <= i {
+                            let pb: CVPixelBuffer? = autoreleasepool {
+                                guard let sample = videoOut.copyNextSampleBuffer() else { return nil }
+                                return CMSampleBufferGetImageBuffer(sample)
+                            }
+                            guard let pb else {
+                                if reader.status == .failed {
+                                    log.write("Reading failed: \(reader.error?.localizedDescription ?? "?")")
+                                }
+                                return nil
+                            }
+                            frames[nextToRead] = pb
+                            nextToRead += 1
                         }
+                        return frames[i]
+                    }
+
+                    var k = 0
+                    do {
+                        frameLoop: while true {
+                            if cancelFlag.isSet { throw CancellationError() }
+                            let finished: Bool = try autoreleasepool {
+                                let pos = Double(k) * step
+                                var i = Int((pos + 1e-6).rounded(.down))
+                                var t = pos - Double(i)
+                                if t > 0.995 { i += 1; t = 0 }
+                                guard let a = frame(i) else { return true }
+                                for old in Array(frames.keys) where old < i {
+                                    frames[old] = nil; padded[old] = nil; cutAfter[old] = nil
+                                }
+
+                                var picture: CVPixelBuffer = a
+                                if t >= 0.005, let interpolator {
+                                    guard let b = frame(i + 1) else { return true }
+                                    let isCut: Bool
+                                    if let known = cutAfter[i] { isCut = known } else {
+                                        isCut = cuts.difference(a, b) > 0.14
+                                        cutAfter[i] = isCut
+                                    }
+                                    if isCut {
+                                        picture = t < 0.5 ? a : b
+                                    } else {
+                                        if padded[i] == nil { padded[i] = try interpolator.pad(a) }
+                                        if padded[i + 1] == nil { padded[i + 1] = try interpolator.pad(b) }
+                                        picture = try interpolator.interpolate(padded[i]!, padded[i + 1]!, t: Float(t))
+                                    }
+                                }
+
+                                let time = CMTime(value: CMTimeValue(k) * 1000, timescale: CMTimeScale((outFPS * 1000).rounded()))
+                                let big = try upscaler.upscale(picture, time: time)
+                                while !videoIn.isReadyForMoreMediaData {
+                                    if writer.status == .failed { throw writer.error ?? FrameBoostError.message("Writing failed.") }
+                                    if cancelFlag.isSet { throw CancellationError() }
+                                    usleep(2000)
+                                }
+                                guard adaptor.append(big, withPresentationTime: time) else {
+                                    throw writer.error ?? FrameBoostError.message("Couldn't write frame \(k).")
+                                }
+                                k += 1
+
+                                if k % 12 == 1 || k == total {
+                                    let preview = self.makePreview(big)
+                                    onProgress(JobProgress(done: k, total: max(total, k), elapsed: Date().timeIntervalSince(start), preview: preview))
+                                }
+                                if k % 240 == 0 {
+                                    ci.clearCaches()
+                                    log.write("frame \(k)/\(total) \(DiagnosticsLog.memoryText())")
+                                }
+                                return false
+                            }
+                            if finished { break frameLoop }
+                        }
+                        cont.resume(returning: k)
+                    } catch {
+                        log.write("Video stopped at frame \(k): \(error.localizedDescription) \(DiagnosticsLog.memoryText())")
+                        cont.resume(throwing: error)
                     }
                 }
-
-                let time = CMTime(value: CMTimeValue(k) * 1000, timescale: CMTimeScale((outFPS * 1000).rounded()))
-                let big = try await upscaler.upscale(picture, time: time)
-                while !videoIn.isReadyForMoreMediaData {
-                    if writer.status == .failed { throw writer.error ?? FrameBoostError.message("Writing failed.") }
-                    try await Task.sleep(nanoseconds: 2_000_000)
-                }
-                guard adaptor.append(big, withPresentationTime: time) else {
-                    throw writer.error ?? FrameBoostError.message("Couldn't write frame \(k).")
-                }
-                k += 1
-
-                if k % 12 == 1 || k == total {
-                    let preview = makePreview(big)
-                    onProgress(JobProgress(done: k, total: max(total, k), elapsed: Date().timeIntervalSince(start), preview: preview))
-                }
+                thread.stackSize = 8 << 20
+                thread.qualityOfService = .userInitiated
+                thread.start()
             }
+        } onCancel: {
+            cancelFlag.set()
+        }
         } catch {
             reader.cancelReading()
             audioPump?.cancel()
             writer.cancelWriting()
+            try? FileManager.default.removeItem(at: output)
             throw error
         }
-
+        let k = written
         videoIn.markAsFinished()
         await audioPump?.waitUntilDone()
         await writer.finishWriting()
@@ -335,5 +377,51 @@ enum Fmt {
         let t = Int(s.rounded())
         return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60)
                          : String(format: "%d:%02d", t / 60, t % 60)
+    }
+}
+
+final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func set() { lock.lock(); value = true; lock.unlock() }
+}
+
+/// A small text log in Files › On My iPad › FrameBoost, to see what happened if something goes wrong.
+final class DiagnosticsLog: @unchecked Sendable {
+    static let shared = DiagnosticsLog()
+    private let queue = DispatchQueue(label: "frameboost.log")
+    private let url = OutputFolder.url.appendingPathComponent("FrameBoost log.txt")
+    private let formatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f
+    }()
+
+    func write(_ line: String) {
+        let text = "\(formatter.string(from: Date()))  \(line)\n"
+        queue.async { [url] in
+            // keep the log small
+            if let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int, size > 2_000_000 {
+                try? FileManager.default.removeItem(at: url)
+            }
+            if let h = try? FileHandle(forWritingTo: url) {
+                h.seekToEndOfFile(); h.write(Data(text.utf8)); try? h.close()
+            } else {
+                try? Data(text.utf8).write(to: url)
+            }
+        }
+    }
+
+    /// App memory use and how much more iPadOS allows.
+    static func memoryText() -> String {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        let used = kr == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : -1
+        let left = Double(os_proc_available_memory()) / 1_048_576
+        return String(format: "memory used %.0f MB, %.0f MB left", used, left)
     }
 }

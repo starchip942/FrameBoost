@@ -89,6 +89,7 @@ final class PhotoUpscaler {
 
         for (n, keep) in rects.enumerated() {
             try Task.checkCancellation()
+            try autoreleasepool {
             // The area actually fed in: the kept part plus a margin of real neighbours (edges repeated outside the photo).
             let ox = Int(keep.minX) - margin, oy = Int(keep.minY) - margin
             let tile = source.clampedToExtent()
@@ -107,11 +108,7 @@ final class PhotoUpscaler {
                     sourceFrame: sf, previousFrame: nil, previousOutputFrame: nil, opticalFlow: nil,
                     submissionMode: .random, destinationFrame: df)
             else { throw FrameBoostError.message("Couldn't set up the upscaler.") }
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                processor.process(parameters: params) { _, error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
-                }
-            }
+            try runProcessor(processor, params)
             let s = CGFloat(scale)
             let placed = CIImage(cvPixelBuffer: dst)
                 .transformed(by: CGAffineTransform(translationX: CGFloat(ox) * s, y: CGFloat(oy) * s))
@@ -120,7 +117,9 @@ final class PhotoUpscaler {
             destination.colorSpace = nil
             let task = try ci.startTask(toRender: placed, from: keepOut, to: destination, at: keepOut.origin)
             _ = try task.waitUntilCompleted()
+            }
             onProgress(Double(n + 1) / Double(rects.count))
+            await Task.yield()
         }
         return CIImage(cvPixelBuffer: result)
     }

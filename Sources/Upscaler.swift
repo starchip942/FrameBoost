@@ -89,7 +89,7 @@ final class Upscaler {
 
     deinit { processor?.endSession() }
 
-    func upscale(_ frame: CVPixelBuffer, time: CMTime) async throws -> CVPixelBuffer {
+    func upscale(_ frame: CVPixelBuffer, time: CMTime) throws -> CVPixelBuffer {
         switch engine {
         case .none:
             return frame
@@ -113,11 +113,7 @@ final class Upscaler {
                     destinationFrame: dstFrame)
             else { throw FrameBoostError.message("Couldn't set up the upscaler for this frame.") }
 
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                processor.process(parameters: params) { _, error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
-                }
-            }
+            try runProcessor(processor, params)
             previousSource = srcFrame
             previousOutput = dstFrame
             return try resize(CIImage(cvPixelBuffer: dst))
@@ -143,4 +139,16 @@ final class Upscaler {
         ci.render(out, to: buffer)
         return buffer
     }
+}
+
+/// Runs one frame through Apple's processor and waits for it (used on the frame thread).
+func runProcessor(_ processor: VTFrameProcessor, _ params: VTFrameProcessorParameters) throws {
+    let done = DispatchSemaphore(value: 0)
+    var failure: Error?
+    processor.process(parameters: params) { _, error in
+        failure = error
+        done.signal()
+    }
+    done.wait()
+    if let failure { throw failure }
 }
