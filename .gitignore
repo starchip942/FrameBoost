@@ -1,0 +1,5 @@
+*.ipa
+build/
+Payload/
+FrameBoost.xcodeproj/
+.DS_Store
