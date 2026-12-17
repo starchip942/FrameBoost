@@ -80,13 +80,14 @@ struct PhotoView: View {
     }
 
     private var help: String {
+        let size: String
         switch queue.photoResolution {
-        case .p1080: return "Short side 1080 pixels (1920×1080 for a landscape picture)."
-        case .k2: return "Short side 1440 pixels (2560×1440 for a landscape picture)."
-        case .k4: return "Short side 2160 pixels (3840×2160 for a landscape picture)."
-        case .k8: return "Short side 4320 pixels (7680×4320 for a landscape picture)."
+        case .p1080: size = "Short side 1080 pixels (1920×1080 for a landscape picture)."
+        case .k2: size = "Short side 1440 pixels (2560×1440 for a landscape picture)."
+        case .k4: size = "Short side 2160 pixels (3840×2160 for a landscape picture)."
+        case .k8: size = "Short side 4320 pixels (7680×4320 for a landscape picture)."
         }
-        + " Pictures already this big are kept as they are."
+        return size + " Pictures already this big are kept as they are."
     }
 }
 
