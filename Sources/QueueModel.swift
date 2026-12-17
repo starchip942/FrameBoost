@@ -100,7 +100,7 @@ final class QueueModel: ObservableObject {
 
     // While working
     @Published var keepScreenOn = true { didSet { applyScreen() } }
-    @Published var dimScreen = true { didSet { applyScreen() } }
+    @Published var dimScreen = false { didSet { applyScreen() } }
     @Published var autoSaveToPhotos = true
     @Published var autoStart = true
 
