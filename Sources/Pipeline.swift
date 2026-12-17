@@ -61,6 +61,7 @@ struct JobSettings {
         guard let target = resolution.shortSide else { return (info.width, info.height) }
         let short = Double(min(info.width, info.height))
         let ratio = Double(target) / short
+        if ratio <= 1 { return (info.width, info.height) }   // never shrinks: already this big
         func even(_ v: Double) -> Int { max(2, Int((v / 2).rounded()) * 2) }
         return (even(Double(info.width) * ratio), even(Double(info.height) * ratio))
     }
@@ -83,24 +84,20 @@ final class Pipeline {
     let output: URL
     private let ci: CIContext
 
-    init(info: VideoInfo, settings: JobSettings) {
+    init(info: VideoInfo, settings: JobSettings, name: String) {
         self.info = info
         self.settings = settings
-        let name = info.url.deletingPathExtension().lastPathComponent
-        let (w, h) = settings.outputSize(for: info)
+        let (_, h) = settings.outputSize(for: info)
         let fps = Int(settings.outputFPS(for: info).rounded())
-        output = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(name) \(h)p\(fps) FrameBoost.mov")
+        output = OutputFolder.newURL(base: "\(name) \(h)p\(fps)", ext: "mov")
         if let device = MTLCreateSystemDefaultDevice() {
             ci = CIContext(mtlDevice: device, options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .cacheIntermediates: false])
         } else {
             ci = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
         }
-        _ = w
     }
 
     func run(useAppleUpscaler: Bool, onProgress: @escaping (JobProgress) -> Void) async throws -> URL {
-        try? FileManager.default.removeItem(at: output)
         let start = Date()
         let asset = AVURLAsset(url: info.url)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
@@ -305,5 +302,38 @@ final class AudioPump {
 
     func waitUntilDone() async {
         while !isFinished { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+}
+
+/// Finished files go to On My iPad › FrameBoost in the Files app.
+enum OutputFolder {
+    static var url: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("FrameBoost", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func newURL(base: String, ext: String) -> URL {
+        var url = url.appendingPathComponent("\(base).\(ext)")
+        var n = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = self.url.appendingPathComponent("\(base) \(n).\(ext)")
+            n += 1
+        }
+        return url
+    }
+}
+
+enum Fmt {
+    static func fps(_ f: Double) -> String {
+        abs(f - f.rounded()) < 0.01 ? String(Int(f.rounded())) : String(format: "%.2f", f)
+    }
+
+    static func time(_ s: Double) -> String {
+        guard s.isFinite, s >= 0 else { return "–" }
+        let t = Int(s.rounded())
+        return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60)
+                         : String(format: "%d:%02d", t / 60, t % 60)
     }
 }

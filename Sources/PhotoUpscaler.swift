@@ -166,3 +166,61 @@ func makeUIImage(_ image: CIImage, ci: CIContext, colorSpace: CGColorSpace, maxS
     guard let cg = ci.createCGImage(img, from: rect, format: .RGBA8, colorSpace: colorSpace) else { return nil }
     return UIImage(cgImage: cg)
 }
+
+enum PhotoResolution: String, CaseIterable, Identifiable {
+    case p1080 = "1080p", k2 = "2K", k4 = "4K", k8 = "8K"
+    var id: String { rawValue }
+    var shortSide: Int {
+        switch self {
+        case .p1080: return 1080
+        case .k2: return 1440
+        case .k4: return 2160
+        case .k8: return 4320
+        }
+    }
+}
+
+enum PhotoJob {
+    /// Size of the finished photo. Never smaller than the original.
+    static func targetSize(width w: Int, height h: Int, resolution: PhotoResolution) -> (Int, Int) {
+        let ratio = Double(resolution.shortSide) / Double(min(w, h))
+        if ratio <= 1 { return (w, h) }
+        return (Int((Double(w) * ratio).rounded()), Int((Double(h) * ratio).rounded()))
+    }
+
+    /// Apple's ×2 or ×4 step for this photo (nil when no upscaling is needed).
+    static func appleScale(width w: Int, height h: Int, target: (Int, Int)) -> Int? {
+        let ratio = Double(target.1) / Double(h)
+        guard ratio > 1.001 else { return nil }
+        let scales = PhotoUpscaler.supportedScales
+        let fits = scales.filter { w * h * $0 * $0 <= 160_000_000 }
+        return fits.first(where: { Double($0) >= ratio - 0.001 }) ?? fits.last
+    }
+
+    /// Upscales a photo file and saves the result as PNG in the output folder.
+    static func run(url: URL, name: String, resolution: PhotoResolution, ci: CIContext,
+                    onProgress: @escaping (Double) -> Void) async throws -> (URL, (Int, Int), UIImage?) {
+        let photo = try LoadedPhoto.load(url, ci: ci)
+        let target = targetSize(width: photo.width, height: photo.height, resolution: resolution)
+        var image = photo.image
+        if let s = appleScale(width: photo.width, height: photo.height, target: target) {
+            image = try await PhotoUpscaler(scale: s, ci: ci).upscale(photo.image, onProgress: onProgress)
+        }
+        let (tw, th) = target
+        if Int(image.extent.width) != tw || Int(image.extent.height) != th {
+            let scale = Double(th) / image.extent.height
+            let aspect = (Double(tw) / image.extent.width) / scale
+            image = image.applyingFilter("CILanczosScaleTransform",
+                                         parameters: [kCIInputScaleKey: scale, kCIInputAspectRatioKey: aspect])
+                .clampedToExtent()
+                .cropped(to: CGRect(x: 0, y: 0, width: tw, height: th))
+        }
+        let out = OutputFolder.newURL(base: "\(name) \(resolution.rawValue)", ext: "png")
+        guard let png = ci.pngRepresentation(of: image, format: .RGBA8, colorSpace: photo.colorSpace) else {
+            throw FrameBoostError.message("Couldn't save the upscaled photo.")
+        }
+        try png.write(to: out)
+        onProgress(1)
+        return (out, target, makeUIImage(image, ci: ci, colorSpace: photo.colorSpace, maxSide: 2000))
+    }
+}
