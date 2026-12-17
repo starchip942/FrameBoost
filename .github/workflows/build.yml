@@ -10,10 +10,18 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26   # Xcode 26 / iOS 26 SDK (needed for Apple's super resolution API)
+    runs-on: macos-15   # more machines free than macos-26; Xcode 26 is picked below
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - name: Use Xcode 26 (needed for Apple's super resolution API)
+        run: |
+          ls -d /Applications/Xcode*.app
+          X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          test -n "$X"
+          sudo xcode-select -s "$X"
+          xcodebuild -version
 
       - uses: actions/setup-python@v5
         with:
